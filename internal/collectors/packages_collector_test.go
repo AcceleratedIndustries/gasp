@@ -139,9 +139,7 @@ func newTestCollector(t *testing.T, root string, r *fakeRunner, clock *fakeClock
 	c := newPackageCollector(testSettings(), stateDir, pkgFS{root: root}, r, clock.now)
 	c.startOnce.Do(func() {}) // keep Collect from starting the goroutine
 	if c.backend != nil {
-		c.loadState()
-		c.networkSupported = c.settings.AllowNetwork && c.backend.Name() == "pacman"
-		c.scheduleFirstNetwork()
+		c.prepare()
 	}
 	return c
 }
@@ -356,7 +354,7 @@ func TestPacmanNetworkCheckWithArchAudit(t *testing.T) {
 	r := newFakeRunner("pacman", "checkupdates", "arch-audit")
 	setupPacman(r)
 	dbDir := filepath.Join(stateDir, "checkup-db")
-	r.set("arch-audit --dbpath "+dbDir, cmdResult{Stdout: readFixture(t, "arch-audit.txt")}, nil)
+	r.set("arch-audit --format "+archAuditFormat, cmdResult{Stdout: readFixture(t, "arch-audit-format.txt")}, nil)
 	clock := &fakeClock{t: time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)}
 
 	c := newTestCollector(t, root, r, clock, stateDir)
@@ -404,6 +402,135 @@ func TestPacmanNetworkCheckWithArchAudit(t *testing.T) {
 	}
 	if m.SecurityUpdatesPending == nil || *m.SecurityUpdatesPending != 1 {
 		t.Fatalf("audit findings lost on restart: %v", m.SecurityUpdatesPending)
+	}
+}
+
+// An arch-audit without --format exits with a usage error; GASP falls back
+// to the sentence output.
+func TestPacmanArchAuditFallsBackToText(t *testing.T) {
+	r := newFakeRunner("pacman", "checkupdates", "arch-audit")
+	setupPacman(r)
+	r.set("arch-audit --format "+archAuditFormat, cmdResult{ExitCode: 1, Stderr: []byte("error: Found argument '--format' which wasn't expected")}, nil)
+	r.set("arch-audit", cmdResult{Stdout: readFixture(t, "arch-audit.txt")}, nil)
+	p := &pacmanBackend{runner: r}
+	out, err := p.NetworkCheck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.SecurityKnown || len(out.Security) != 2 || len(out.Unfixed) != 2 {
+		t.Fatalf("security=%+v unfixed=%+v known=%v", out.Security, out.Unfixed, out.SecurityKnown)
+	}
+}
+
+// Output GASP cannot read must not turn into "no security issues".
+func TestPacmanArchAuditUnreadableOutput(t *testing.T) {
+	r := newFakeRunner("pacman", "checkupdates", "arch-audit")
+	setupPacman(r)
+	garbled := cmdResult{Stdout: []byte("Some new format nobody told GASP about\n")}
+	r.set("arch-audit --format "+archAuditFormat, garbled, nil)
+	r.set("arch-audit", garbled, nil)
+	p := &pacmanBackend{runner: r}
+	out, err := p.NetworkCheck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.SecurityKnown || out.Security != nil {
+		t.Fatalf("unreadable output reported as known: %+v", out)
+	}
+
+	// With findings from an earlier run, a later unreadable run keeps them.
+	r.set("arch-audit --format "+archAuditFormat, cmdResult{Stdout: readFixture(t, "arch-audit-format.txt")}, nil)
+	if out, _ = p.NetworkCheck(context.Background()); len(out.Security) != 2 {
+		t.Fatalf("first audit: %+v", out.Security)
+	}
+	r.set("arch-audit --format "+archAuditFormat, garbled, nil)
+	if out, _ = p.NetworkCheck(context.Background()); !out.SecurityKnown || len(out.Security) != 2 {
+		t.Fatalf("previous findings lost: %+v", out.Security)
+	}
+}
+
+// Updates held back by IgnorePkg are counted apart and never as pending,
+// but a security fix among them is still flagged.
+func TestPacmanIgnoredPackages(t *testing.T) {
+	root := archRoot(t)
+	stateDir := t.TempDir()
+	dbDir := filepath.Join(stateDir, "checkup-db")
+	r := newFakeRunner("pacman", "checkupdates", "arch-audit")
+	setupPacman(r)
+	r.set("pacman -Qu --dbpath "+dbDir, cmdResult{Stdout: []byte("openssl 3.4.0-1 -> 3.4.1-1\nvim 9.1.0866-1 -> 9.1.0900-1 [ignored]\nlinux-lts 6.6.60-1 -> 6.6.63-1 [ignored]\n")}, nil)
+	audit := string(readFixture(t, "arch-audit-format.txt")) + "vim\tHigh risk\t9.1.0900-1\tCVE-2026-5555\tarbitrary code execution\n"
+	r.set("arch-audit --format "+archAuditFormat, cmdResult{Stdout: []byte(audit)}, nil)
+	clock := &fakeClock{t: time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)}
+
+	c := newTestCollector(t, root, r, clock, stateDir)
+	c.refresh(context.Background(), true)
+	m := collectPkgs(t, c)
+	if *m.UpdatesPending != 3 || m.UpdatesIgnored == nil || *m.UpdatesIgnored != 2 {
+		t.Fatalf("pending=%v ignored=%v, want 3 and 2", m.UpdatesPending, m.UpdatesIgnored)
+	}
+	if *m.SecurityUpdatesPending != 3 || m.State != "security_updates_pending" {
+		t.Fatalf("security=%d state=%s, want openssl, glibc and the ignored vim", *m.SecurityUpdatesPending, m.State)
+	}
+	var vim *types.PackageUpdate
+	for i := range m.SecurityUpdates {
+		if m.SecurityUpdates[i].Name == "vim" {
+			vim = &m.SecurityUpdates[i]
+		}
+	}
+	if vim == nil || !vim.Ignored || vim.Available != "9.1.0900-1" {
+		t.Errorf("vim = %+v", vim)
+	}
+	for _, u := range m.SecurityUpdates {
+		if u.Name != "vim" && u.Ignored {
+			t.Errorf("%s marked ignored", u.Name)
+		}
+	}
+	if len(m.NeedsUpdateReasons) == 0 || !strings.Contains(m.NeedsUpdateReasons[0], "1 held back by IgnorePkg") {
+		t.Errorf("reasons = %v", m.NeedsUpdateReasons)
+	}
+	for _, want := range []string{"3 updates pending, 2 of them security (", "2 updates held back by IgnorePkg, not counted as pending", "1 security update held back by IgnorePkg (vim)"} {
+		if !strings.Contains(m.Interpretation, want) {
+			t.Errorf("interpretation %q lacks %q", m.Interpretation, want)
+		}
+	}
+	for k := range c.state.FirstSeen {
+		if strings.HasPrefix(k, "vim@") || strings.HasPrefix(k, "linux-lts@") {
+			t.Errorf("ignored package tracked for age: %s", k)
+		}
+	}
+}
+
+// Without security data, ignored updates are only a count: nothing pending,
+// nothing flagged for them.
+func TestPacmanIgnoredOnlyLocal(t *testing.T) {
+	root := archRoot(t)
+	r := newFakeRunner("pacman")
+	r.set("pacman -Qu", cmdResult{Stdout: []byte("vim 9.1.0866-1 -> 9.1.0900-1 [ignored]\n")}, nil)
+	c := newTestCollector(t, root, r, &fakeClock{t: rollupNow}, "")
+	c.refresh(context.Background(), true)
+	m := collectPkgs(t, c)
+	if *m.UpdatesPending != 0 || m.UpdatesIgnored == nil || *m.UpdatesIgnored != 1 {
+		t.Fatalf("pending=%v ignored=%v", m.UpdatesPending, m.UpdatesIgnored)
+	}
+	if m.State == "updates_pending" || m.OldestPendingDays != nil {
+		t.Errorf("state=%s oldest=%v: ignored updates must not count as pending", m.State, m.OldestPendingDays)
+	}
+	if !strings.Contains(m.Interpretation, "nothing pending outside IgnorePkg") {
+		t.Errorf("interpretation = %q", m.Interpretation)
+	}
+}
+
+// When pacman -Qu --dbpath fails, the ignored count is unknown, not zero.
+func TestPacmanIgnoredUnknown(t *testing.T) {
+	r := newFakeRunner("pacman", "checkupdates")
+	setupPacman(r) // no response for pacman -Qu --dbpath: the fake exits 127
+	p := &pacmanBackend{runner: r, dbDir: filepath.Join(t.TempDir(), "checkup-db")}
+	out, err := p.NetworkCheck(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.IgnoredKnown || out.Ignored != nil || len(out.Pending) != 3 {
+		t.Errorf("ignored known=%v %+v pending=%d", out.IgnoredKnown, out.Ignored, len(out.Pending))
 	}
 }
 
@@ -507,5 +634,147 @@ func TestManagerPackageSummary(t *testing.T) {
 	}
 	if len(snap.Summary.RecentChanges) != 1 || snap.Summary.RecentChanges[0] != "System package update completed 6h ago" {
 		t.Errorf("recent changes = %v", snap.Summary.RecentChanges)
+	}
+}
+
+// Replays the Arch test run (Nov 2026): nano downgraded to 8.6-1, arch-audit
+// 0.2.0 reading the fake tracker. GASP must flag nano, then keep flagging it
+// once IgnorePkg holds it back.
+func TestPacmanArchAudit020Replay(t *testing.T) {
+	root := archRoot(t)
+	stateDir := t.TempDir()
+	dbDir := filepath.Join(stateDir, "checkup-db")
+	r := newFakeRunner("pacman", "checkupdates", "arch-audit")
+	r.set("checkupdates", cmdResult{Stdout: []byte("nano 8.6-1 -> 9.3-1\n")}, nil)
+	r.set("pacman -Qu --dbpath "+dbDir, cmdResult{Stdout: []byte("nano 8.6-1 -> 9.3-1\n")}, nil)
+	r.set("arch-audit --format "+archAuditFormat, cmdResult{Stdout: readFixture(t, "arch-audit-0.2.0-fake-format.txt")}, nil)
+	clock := &fakeClock{t: time.Date(2026, 11, 27, 16, 15, 0, 0, time.Local)}
+
+	c := newTestCollector(t, root, r, clock, stateDir)
+	c.refresh(context.Background(), true)
+	m := collectPkgs(t, c)
+	if *m.UpdatesPending != 1 || *m.UpdatesIgnored != 0 || *m.SecurityUpdatesPending != 1 || *m.VulnerableUnfixed != 1 {
+		t.Fatalf("pending=%d ignored=%d security=%d unfixed=%d", *m.UpdatesPending, *m.UpdatesIgnored, *m.SecurityUpdatesPending, *m.VulnerableUnfixed)
+	}
+	if m.State != "security_updates_pending" || m.SecurityMaxSeverity != "high" || !m.NeedsUpdate {
+		t.Errorf("state=%s severity=%s needs_update=%v", m.State, m.SecurityMaxSeverity, m.NeedsUpdate)
+	}
+	if len(m.SecurityUpdates) != 1 || m.SecurityUpdates[0].Name != "nano" || m.SecurityUpdates[0].Installed != "8.6-1" || m.SecurityUpdates[0].Ignored {
+		t.Errorf("security updates = %+v", m.SecurityUpdates)
+	}
+	if len(m.NeedsUpdateReasons) != 1 || m.NeedsUpdateReasons[0] != "1 security update pending (max severity: high)" {
+		t.Errorf("reasons = %v", m.NeedsUpdateReasons)
+	}
+	if !strings.HasPrefix(m.Interpretation, "1 update pending, 1 of them security (nano); 1 vulnerable package with no fix yet") {
+		t.Errorf("interpretation = %q", m.Interpretation)
+	}
+
+	// IgnorePkg = nano: checkupdates hides it, pacman -Qu marks it.
+	r.set("checkupdates", cmdResult{ExitCode: 2}, nil)
+	stateDir = t.TempDir() // fresh state, so the network check runs again
+	r.set("pacman -Qu --dbpath "+filepath.Join(stateDir, "checkup-db"), cmdResult{Stdout: []byte("nano 8.6-1 -> 9.3-1 [ignored]\n")}, nil)
+	c = newTestCollector(t, root, r, clock, stateDir)
+	c.refresh(context.Background(), true)
+	m = collectPkgs(t, c)
+	if *m.UpdatesPending != 0 || *m.UpdatesIgnored != 1 || *m.SecurityUpdatesPending != 1 || !m.NeedsUpdate {
+		t.Fatalf("ignored: pending=%d ignored=%d security=%d needs=%v", *m.UpdatesPending, *m.UpdatesIgnored, *m.SecurityUpdatesPending, m.NeedsUpdate)
+	}
+	if len(m.SecurityUpdates) != 1 || !m.SecurityUpdates[0].Ignored {
+		t.Errorf("security updates = %+v", m.SecurityUpdates)
+	}
+	if len(m.NeedsUpdateReasons) != 1 || m.NeedsUpdateReasons[0] != "1 security update pending (max severity: high, 1 held back by IgnorePkg)" {
+		t.Errorf("reasons = %v", m.NeedsUpdateReasons)
+	}
+	if !strings.HasPrefix(m.Interpretation, "nothing pending outside IgnorePkg; 1 update held back by IgnorePkg, not counted as pending; 1 security update held back by IgnorePkg (nano)") {
+		t.Errorf("interpretation = %q", m.Interpretation)
+	}
+}
+
+// With arch-audit installed, an unknown security status names its real
+// cause instead of asking to install arch-audit.
+func TestPacmanSecurityUnknownReasons(t *testing.T) {
+	// Network check unavailable (no checkupdates), so arch-audit never runs.
+	r := newFakeRunner("pacman", "arch-audit")
+	r.set("pacman -Qu", cmdResult{ExitCode: 1}, nil)
+	clock := &fakeClock{t: rollupNow}
+	c := newTestCollector(t, archRoot(t), r, clock, "")
+	c.refresh(context.Background(), true)
+	m := collectPkgs(t, c)
+	if m.SecurityUpdatesPending != nil || !strings.Contains(m.Interpretation, whyNetworkOff) || strings.Contains(m.Interpretation, "install arch-audit") {
+		t.Errorf("network off: %q", m.Interpretation)
+	}
+
+	// Network check not run yet.
+	p := &pacmanBackend{runner: r}
+	if out, _ := p.LocalCheck(context.Background()); out.SecurityKnown || out.SecurityUnknownWhy != whyAuditNotRun {
+		t.Errorf("not run yet: known=%v why=%q", out.SecurityKnown, out.SecurityUnknownWhy)
+	}
+
+	// arch-audit ran and its output could not be read, with nothing earlier
+	// to fall back on.
+	r = newFakeRunner("pacman", "checkupdates", "arch-audit")
+	setupPacman(r)
+	garbled := cmdResult{Stdout: []byte("Some new format nobody told GASP about\n")}
+	r.set("arch-audit --format "+archAuditFormat, garbled, nil)
+	r.set("arch-audit", garbled, nil)
+	p = &pacmanBackend{runner: r}
+	if out, _ := p.NetworkCheck(context.Background()); out.SecurityKnown || out.SecurityUnknownWhy != whyAuditFailed {
+		t.Errorf("unreadable: known=%v why=%q", out.SecurityKnown, out.SecurityUnknownWhy)
+	}
+
+	// Not installed: the hint stays.
+	r = newFakeRunner("pacman")
+	r.set("pacman -Qu", cmdResult{ExitCode: 1}, nil)
+	p = &pacmanBackend{runner: r}
+	if out, _ := p.LocalCheck(context.Background()); out.SecurityUnknownWhy != whyNoAudit {
+		t.Errorf("not installed: why=%q", out.SecurityUnknownWhy)
+	}
+}
+
+// A package held back by IgnorePkg keeps its first-seen time, so releasing
+// it does not restart the clock, but a package first seen while held back
+// gets no time until it is pending.
+func TestPacmanFirstSeenKeptWhileIgnored(t *testing.T) {
+	r := newFakeRunner("pacman")
+	clock := &fakeClock{t: rollupNow}
+	c := newTestCollector(t, archRoot(t), r, clock, "")
+	check := func(out string) {
+		t.Helper()
+		r.set("pacman -Qu", cmdResult{Stdout: []byte(out)}, nil)
+		c.refresh(context.Background(), true)
+	}
+	const nanoKey, lessKey = "nano@9.3-1", "less@700-1"
+
+	check("nano 8.6-1 -> 9.3-1\n")
+	first := c.state.FirstSeen[nanoKey]
+	if first.IsZero() {
+		t.Fatalf("nano not tracked: %v", c.state.FirstSeen)
+	}
+
+	clock.add(10 * time.Minute)
+	check("nano 8.6-1 -> 9.3-1 [ignored]\nless 692-1 -> 700-1 [ignored]\n")
+	if got := c.state.FirstSeen[nanoKey]; !got.Equal(first) {
+		t.Fatalf("nano's first-seen changed while ignored: %v, want %v", got, first)
+	}
+	if _, ok := c.state.FirstSeen[lessKey]; ok {
+		t.Errorf("less got a first-seen time while held back: %v", c.state.FirstSeen)
+	}
+	if m := collectPkgs(t, c); m.OldestPendingDays != nil {
+		t.Errorf("ignored packages counted toward age: %v", *m.OldestPendingDays)
+	}
+
+	clock.add(10 * time.Minute)
+	check("nano 8.6-1 -> 9.3-1\nless 692-1 -> 700-1\n")
+	if got := c.state.FirstSeen[nanoKey]; !got.Equal(first) {
+		t.Errorf("nano's first-seen reset on release: %v, want %v", got, first)
+	}
+	if got := c.state.FirstSeen[lessKey]; !got.Equal(clock.t) {
+		t.Errorf("less first-seen = %v, want %v", got, clock.t)
+	}
+
+	// Upgraded: forgotten.
+	check("")
+	if len(c.state.FirstSeen) != 0 {
+		t.Errorf("first seen after upgrade = %v", c.state.FirstSeen)
 	}
 }

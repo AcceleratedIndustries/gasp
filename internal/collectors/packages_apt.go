@@ -28,12 +28,22 @@ type checkResult struct {
 	// SecurityKnown is false when this check cannot tell security updates
 	// from routine ones (for example pacman without arch-audit).
 	SecurityKnown bool
+	// SecurityUnknownWhy says why security status is unknown, for the
+	// interpretation (empty when known, or when there is nothing to say).
+	SecurityUnknownWhy string
 	// Security lists packages with a known security issue that an
 	// available update fixes.
 	Security []types.PackageUpdate
 	// Unfixed lists vulnerable packages with no fix released yet. Only
 	// arch-audit reports these; nil means unknown.
 	Unfixed []types.PackageUpdate
+	// Ignored lists updates held back by the package manager's own
+	// configuration (pacman IgnorePkg/IgnoreGroup). They are not pending:
+	// they never count toward updates_pending, first-seen age or the
+	// overdue rule. A security fix among them is still flagged.
+	// IgnoredKnown is false when the check could not tell.
+	Ignored      []pendingPackage
+	IgnoredKnown bool
 }
 
 // pkgBackend is one package manager.
